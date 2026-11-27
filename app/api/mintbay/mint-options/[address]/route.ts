@@ -40,7 +40,9 @@ const abi = parseAbi([
   'function claimsUsed(bytes32) view returns (uint256)',
   'function claimsPerToken() view returns (uint256)',
   'function ownerOf(uint256) view returns (address)',
-  'function oneShotRemint(uint256)',
+   'function oneShotRemint(uint256)',
+   'function tokenBoundClaimEnabled() view returns (bool)',
+   'function claimTBAConfigs(address) view returns (address registry, address implementation, bytes32 salt, uint256 chainId)',
 ]);
 const getClient=(chainId:number)=>createPublicClient({chain:supportedChains.find(c=>c.id===chainId)!,transport:http(process.env.ALCHEMY_API_KEY&&alchemyNetwork[chainId]?`https://${alchemyNetwork[chainId]}.g.alchemy.com/v2/${process.env.ALCHEMY_API_KEY}`:publicRpc[chainId])});
 type Obj = Record<string,unknown>;
@@ -184,7 +186,7 @@ export async function GET(request:NextRequest,{params}:{params:Promise<{address:
   const supply=await resolveMintSupply(client,contract,c.maxSupply,chainId);
   return NextResponse.json(supply,{headers:{'Cache-Control':'no-store'}});
  }
- const [supply,buildRes,publicCount,perWallet,holder,burn,oneShot,claimPerToken]=await Promise.all([
+ const [supply,buildRes,publicCount,perWallet,holder,burn,oneShot,claimPerToken,tbaEnabled]=await Promise.all([
   resolveMintSupply(client,contract,c.maxSupply,chainId),
   fetch(`${API}/v1/builds/${(c as typeof c & {buildId?:string}).buildId}/config`,{next:{revalidate:600}}).then(r=>r.ok?r.json():null).catch(()=>null),
   wallet?safeRead(client,contract,'publicMintsCount',[wallet],BigInt(0)):Promise.resolve(BigInt(0)),
@@ -192,7 +194,8 @@ export async function GET(request:NextRequest,{params}:{params:Promise<{address:
   safeRead(client,contract,'holderClaimEnabled',[],false),
   safeRead(client,contract,'burnClaimEnabled',[],false),
   safeRead(client,contract,'oneShotEnabled',[],false),
-  safeRead(client,contract,'claimsPerToken',[],BigInt(0))
+  safeRead(client,contract,'claimsPerToken',[],BigInt(0)),
+  safeRead(client,contract,'tokenBoundClaimEnabled',[],false)
  ]);
  // Read the schema of the immutable Studio build. V6 and V5.1 use the same
  // Holder Claim contract ABI, but store feature configuration under different keys.
@@ -212,6 +215,24 @@ export async function GET(request:NextRequest,{params}:{params:Promise<{address:
  const holderSources=uniqueAddresses([...configuredHolder,...initialHolder,...holderEvents.sources]);
  const burnSources=uniqueAddresses([...configuredBurn,...burnEvents.sources]);
  const methods:{holder:Array<{source:string;tokenId:string;priceWei:string;remaining:number}>; burn:Array<{source:string;tokenId:string}>;oneShot:Array<{tokenId:string}>}={holder:[],burn:[],oneShot:[]};
+ // Only expose real on-chain initialized TBA settings; never trust the build config for activation.
+ type TBAConfig={registry:`0x${string}`;implementation:`0x${string}`;salt:`0x${string}`;chainId:number};
+ const tbaConfigs:Record<string,TBAConfig>={};
+ if(holder && tbaEnabled && !isLegacy8x8){
+  const results=await Promise.allSettled(holderSources.map(async source=>{
+   const target=source as `0x${string}`;
+   const [approval,config]=await Promise.all([
+    client.readContract({address:contract,abi,functionName:'approvedClaimCollections',args:[target]}),
+    client.readContract({address:contract,abi,functionName:'claimTBAConfigs',args:[target]})
+   ]);
+   if(!approval[0]||config[0].toLowerCase()===ZERO||config[1].toLowerCase()===ZERO||Number(config[3])!==chainId)return null;
+   return {source,config:{registry:config[0],implementation:config[1],salt:config[2],chainId:Number(config[3])}};
+  }));
+  for(const entry of results){
+   if(entry.status==='fulfilled'&&entry.value)tbaConfigs[entry.value.source]=entry.value.config;
+  }
+ }
+
  let eligibilityError:string|null=[holderEvents.error,burnEvents.error].filter(Boolean).join(' ')||null;
  if(wallet && !isLegacy8x8){
   if(!process.env.ALCHEMY_API_KEY || !alchemyNetwork[chainId]){
@@ -308,9 +329,9 @@ export async function GET(request:NextRequest,{params}:{params:Promise<{address:
     methods.oneShot=[];
     // Legacy contract does not expose V5 claim/oneShot flags.
     return NextResponse.json({...supply,remainingAllowance:null,
-      features:{holder:true,burn:false,oneShot:false},methods,eligibilityError:legacyError},
+      features:{holder:true,burn:false,oneShot:false,tba:false},tbaConfigs:{},methods,eligibilityError:legacyError},
       {headers:{'Cache-Control':'no-store'}});
   }
   const remainingAllowance=perWallet===BigInt(0)?null:Math.max(0,Number(perWallet-publicCount));
- return NextResponse.json({...supply,remainingAllowance,features:{holder,burn,oneShot},methods,eligibilityError},{headers:{'Cache-Control':'no-store'}});
+ return NextResponse.json({...supply,remainingAllowance,features:{holder,burn,oneShot,tba:Boolean(tbaEnabled && Object.keys(tbaConfigs).length)},tbaConfigs,methods,eligibilityError},{headers:{'Cache-Control':'no-store'}});
 }

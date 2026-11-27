@@ -21,7 +21,8 @@ const abi = parseAbi([
   'function price() view returns (uint256)',
   'function mint(uint256 quantity) payable',
   'function freeMint(uint256 hoodieId)',
-  'function holderClaim(address sourceContract, uint256 sourceTokenId) payable',
+   'function holderClaim(address sourceContract, uint256 sourceTokenId) payable',
+   'function claimToTBA(address sourceContract, uint256 sourceTokenId) payable',
   'function burnAndClaim(address sourceCollection, uint256 sourceTokenId) payable',
   'function oneShotRemint(uint256 tokenId)',
   'function getApproved(uint256 tokenId) view returns (address)',
@@ -38,7 +39,9 @@ const hasPrice = (o: Option): o is Claim => 'priceWei' in o;
 const optionKey = (o: Option, address: string) => `${hasSource(o) ? o.source.toLowerCase() : address.toLowerCase()}:${o.tokenId}`;
 type SupplySource='totalMinted'|'alchemy'|'totalSupply'|'unknown';
 type SupplyData={maxSupply:number;minted:number|null;circulating?:number|null;supplySource?:SupplySource;maxSupplyVerified?:boolean;priceWei:string;priceVerified?:boolean};
-type Eligibility=SupplyData&{remainingAllowance:number|null;features:{holder:boolean;burn:boolean;oneShot:boolean};methods:{holder:Claim[];burn:Burn[];oneShot:OneShot[]};eligibilityError:string|null};
+type TBAConfig={registry:`0x${string}`;implementation:`0x${string}`;salt:`0x${string}`;chainId:number};
+type Eligibility=SupplyData&{remainingAllowance:number|null;features:{holder:boolean;burn:boolean;oneShot:boolean;tba?:boolean};tbaConfigs?:Record<string,TBAConfig>;methods:{holder:Claim[];burn:Burn[];oneShot:OneShot[]};eligibilityError:string|null};
+const registryAbi=parseAbi(['function account(address implementation, bytes32 salt, uint256 chainId, address tokenContract, uint256 tokenId) view returns (address)']);
 // On newer contracts, totalMinted() counts burns too. Legacy deployments may
 // only have totalSupply(), which represents circulating rather than lifetime mints.
 type LiveSupply={lifetime:bigint|null;circulating:bigint|null;maxSupply:bigint|null;priceWei:bigint|null};
@@ -66,6 +69,8 @@ function MintWidgetSession({chainId,address,fallbackPrice,maxSupply,wallet,isCon
  const [qty,setQty]=useState(1);
  const [tab,setTab]=useState<'public'|'holder'|'burn'|'oneShot'>('public');
  const [selected,setSelected]=useState('');
+ const [claimDestination,setClaimDestination]=useState<'wallet'|'tba'>('wallet');
+ const [destinationAddress,setDestinationAddress]=useState<string>('');
  const [consumed,setConsumed]=useState<Record<string,Option>>({});
  const [oneShotPreviews,setOneShotPreviews]=useState<Record<string,Preview>>({});
  // Cache loaded preview IDs without making each thumbnail update restart the effect.
@@ -195,6 +200,18 @@ function MintWidgetSession({chainId,address,fallbackPrice,maxSupply,wallet,isCon
  // A ref stores loaded IDs so each thumbnail update does not restart this queue.
  },[tab,oneShotIds,address,chainId]);
  const chosen=options.find(t=>optionKey(t,address)===selected);
+ const chosenTBAConfig=tab==='holder'&&chosen&&hasSource(chosen)?data?.tbaConfigs?.[chosen.source.toLowerCase()]:undefined;
+ const allowTBA=Boolean(data?.features.tba&&chosenTBAConfig&&!isLegacy8x8);
+ useEffect(()=>{
+  setDestinationAddress('');
+  if(tab!=='holder'||claimDestination!=='tba'||!allowTBA||!chosen||!hasSource(chosen)||!chosenTBAConfig||!client)return;
+  let cancelled=false;
+  client.readContract({address:chosenTBAConfig.registry,abi:registryAbi,functionName:'account',args:[chosenTBAConfig.implementation,chosenTBAConfig.salt,BigInt(chosenTBAConfig.chainId),chosen.source as `0x${string}`,BigInt(chosen.tokenId)]})
+   .then(value=>{if(!cancelled)setDestinationAddress(value);})
+   .catch(()=>{if(!cancelled)setDestinationAddress('');});
+  return()=>{cancelled=true;};
+ },[tab,claimDestination,allowTBA,selected,client,chosen?.tokenId,chosenTBAConfig?.registry,chosenTBAConfig?.implementation,chosenTBAConfig?.salt,chosenTBAConfig?.chainId]);
+
  const requestedGasLimit = tab==='public' ? publicMintGasLimit(quantity) : SINGLE_MINT_GAS;
  const sourceGroups=Array.from(new Set([...options,...claimedOptions].map(o=>hasSource(o)?o.source.toLowerCase():address.toLowerCase())));
  const availableCounts={
@@ -253,14 +270,16 @@ function MintWidgetSession({chainId,address,fallbackPrice,maxSupply,wallet,isCon
     hash=await writeContractAsync({address:contract,abi,functionName:'mint',args:[BigInt(quantity)],value:currentPublicPrice*BigInt(quantity),gas:publicGas,chainId});
    }else if(tab==='holder'){
     if(!chosen||!hasPrice(chosen))throw Error('Choose an eligible NFT.');
+    if(claimDestination==='tba'&&!allowTBA)throw Error('Token-bound claiming is not configured for this selected source.');
     setBusy('Confirm claim in wallet');
     if(mustSimulate){
      if(isLegacy8x8)await simulateOrExplain(()=>client.simulateContract({address:contract,abi,functionName:'freeMint',args:[BigInt(chosen.tokenId)],gas:SINGLE_MINT_GAS,account:wallet}));
-     else await simulateOrExplain(()=>client.simulateContract({address:contract,abi,functionName:'holderClaim',args:[chosen.source as `0x${string}`,BigInt(chosen.tokenId)],value:BigInt(chosen.priceWei),gas:SINGLE_MINT_GAS,account:wallet}));
+     else await simulateOrExplain(()=>client.simulateContract({address:contract,abi,functionName:claimDestination==='tba'?'claimToTBA':'holderClaim',args:[chosen.source as `0x${string}`,BigInt(chosen.tokenId)],value:BigInt(chosen.priceWei),gas:SINGLE_MINT_GAS,account:wallet}));
     }
-    hash=isLegacy8x8
-      ? await writeContractAsync({address:contract,abi,functionName:'freeMint',args:[BigInt(chosen.tokenId)],gas:SINGLE_MINT_GAS,chainId})
-      : await writeContractAsync({address:contract,abi,functionName:'holderClaim',args:[chosen.source as `0x${string}`,BigInt(chosen.tokenId)],value:BigInt(chosen.priceWei),gas:SINGLE_MINT_GAS,chainId});
+     if(claimDestination==='tba'&&!allowTBA)throw Error('Token-bound claiming is not configured for this whitelist contract.');
+     hash=isLegacy8x8
+       ? await writeContractAsync({address:contract,abi,functionName:'freeMint',args:[BigInt(chosen.tokenId)],gas:SINGLE_MINT_GAS,chainId})
+      : await writeContractAsync({address:contract,abi,functionName:claimDestination==='tba'?'claimToTBA':'holderClaim',args:[chosen.source as `0x${string}`,BigInt(chosen.tokenId)],value:BigInt(chosen.priceWei),gas:SINGLE_MINT_GAS,chainId});
    }else if(tab==='burn'){
     if(!chosen||!hasSource(chosen))throw Error('Choose an eligible NFT to burn.');
     const original=chosen.source as `0x${string}`;
@@ -342,7 +361,7 @@ function MintWidgetSession({chainId,address,fallbackPrice,maxSupply,wallet,isCon
    {!isConnected?<><div className="mb-price">{formatEther(price)} {chainId===137?'POL':'ETH'} <small>PER NFT</small></div><WalletConnect/></>:<>
    {loading?<p>CHECKING YOUR MINT OPTIONS…</p>:<>
     <div style={{display:'flex',gap:6,flexWrap:'wrap',marginBottom:18}}>
-     {(['public','holder','burn','oneShot'] as const).filter(k=>k==='public'||Boolean(data?.features[k])).map(k=><button key={k} type="button" onClick={()=>{setTab(k);setSelected('');setError('');}} style={{padding:'8px 11px',border:'2px solid #151515',font:'inherit',fontWeight:800,cursor:'pointer',background:tab===k?'#caff45':'transparent'}}>{labels[k]}{k!=='public'&&data?` (${availableCounts[k]})`:''}</button>)}
+     {(['public','holder','burn','oneShot'] as const).filter(k=>k==='public'||Boolean(data?.features[k])).map(k=><button key={k} type="button" onClick={()=>{setTab(k);setSelected('');setClaimDestination('wallet');setError('');}} style={{padding:'8px 11px',border:'2px solid #151515',font:'inherit',fontWeight:800,cursor:'pointer',background:tab===k?'#caff45':'transparent'}}>{labels[k]}{k!=='public'&&data?` (${availableCounts[k]})`:''}</button>)}
     </div>
     {tab==='public'?<>
      <div className="mb-price">{formatEther(price)} {chainId===137?'POL':'ETH'} <small>PER NFT</small></div>
@@ -386,6 +405,14 @@ function MintWidgetSession({chainId,address,fallbackPrice,maxSupply,wallet,isCon
        })}
        </div>
        {chosen&&<p style={{marginTop:10,fontSize:12}}>SELECTED NFT #{chosen.tokenId}{hasSource(chosen)?` · ${short(chosen.source)}`:''}{hasPrice(chosen)?` · ${formatEther(BigInt(chosen.priceWei))} ETH`:''}</p>}
+        {tab==='holder'&&!isLegacy8x8&&data?.features.tba&&<div style={{margin:'12px 0',padding:12,border:'1px solid #151515'}}>
+         <strong style={{display:'block',marginBottom:9,fontSize:12}}>MINT DESTINATION</strong>
+         <label style={{display:'block',marginBottom:8,cursor:'pointer'}}><input type="radio" name="mintbay-claim-destination" checked={claimDestination==='wallet'} onChange={()=>setClaimDestination('wallet')}/> MY CONNECTED WALLET</label>
+         <label style={{display:'block',cursor:allowTBA?'pointer':'not-allowed',opacity:allowTBA?1:0.5}}><input type="radio" name="mintbay-claim-destination" checked={claimDestination==='tba'} disabled={!allowTBA} onChange={()=>setClaimDestination('tba')}/> HOODIEWALLET (ERC-6551)</label>
+         {chosen&&!allowTBA&&<p style={{fontSize:11,margin:'8px 0 0'}}>Token-bound claim is not configured for this source collection.</p>}
+         {claimDestination==='tba'&&allowTBA&&<p style={{fontSize:11,margin:'8px 0 0',overflowWrap:'anywhere'}}>NFT will be minted directly to your Hoodie token-bound account{destinationAddress?`: ${destinationAddress}`:'. Account address loading…'}</p>}
+         <p style={{fontSize:11,margin:'8px 0 0',opacity:0.7}}>Both destinations use the same claim allowance. Claiming once does not give a second claim.</p>
+        </div>}
        {tab==='burn'&&chosen&&<p style={{fontSize:12,fontWeight:800,marginBottom:14}}>BURNING #{chosen.tokenId} PERMANENTLY DESTROYS THIS NFT.</p>}
        {tab==='oneShot'&&chosen&&<p style={{fontSize:12,fontWeight:800}}>ONE SHOT PERMANENTLY BURNS #{chosen.tokenId} AND MINTS ITS REPLACEMENT.</p>}
       </div>
@@ -393,7 +420,7 @@ function MintWidgetSession({chainId,address,fallbackPrice,maxSupply,wallet,isCon
     </>}
     {data?.eligibilityError&&<p role="status">SOME ELIGIBILITY CHECKS COULD NOT COMPLETE. TRY REFRESHING.</p>}
     <p style={{fontSize:11,opacity:0.7,margin:'8px 0'}}>MINTBAY REQUESTED GAS LIMIT: {formatCount(Number(requestedGasLimit))} · NETWORK FEE SET BY WALLET. VERIFY GAS LIMIT IN METAMASK BEFORE CONFIRMING.</p>
-    {activeChain!==chainId?<button className="btn btn-lime" onClick={()=>switchChain?.({chainId})}>SWITCH TO {chainNames[chainId] || chainId}</button>:<button className="btn btn-lime" disabled={Boolean(busy)||!client||soldOut||supplyUnknown||(tab==='public'&&maxQty===0)||(tab!=='public'&&!chosen)} onClick={()=>void perform()}>{soldOut?'MINTED OUT':supplyUnknown?(supplyChecking?'CHECKING SUPPLY…':'SUPPLY UNAVAILABLE'):busy?`${busy.toUpperCase()}…`:tab==='public'?'MINT NOW ↗':tab==='holder'?(isLegacy8x8?'CLAIM FREE PORTRAIT ↗':'CLAIM NOW ↗'):tab==='burn'?'BURN & CLAIM ↗':'ONE SHOT ↗'}</button>}
+    {activeChain!==chainId?<button className="btn btn-lime" onClick={()=>switchChain?.({chainId})}>SWITCH TO {chainNames[chainId] || chainId}</button>:<button className="btn btn-lime" disabled={Boolean(busy)||!client||soldOut||supplyUnknown||(tab==='public'&&maxQty===0)||(tab!=='public'&&!chosen)} onClick={()=>void perform()}>{soldOut?'MINTED OUT':supplyUnknown?(supplyChecking?'CHECKING SUPPLY…':'SUPPLY UNAVAILABLE'):busy?`${busy.toUpperCase()}…`:tab==='public'?'MINT NOW ↗':tab==='holder'?(isLegacy8x8?'CLAIM FREE PORTRAIT ↗':claimDestination==='tba'?'CLAIM TO HOODIEWALLET ↗':'CLAIM NOW ↗'):tab==='burn'?'BURN & CLAIM ↗':'ONE SHOT ↗'}</button>}
    </>}
   </>}
   {success&&<p role="status">CONFIRMED! <a href={`${supportedChains.find(c=>c.id===chainId)?.blockExplorers?.default.url || 'https://robin.etherscan.io'}/tx/${success}`} target="_blank" rel="noreferrer">VIEW TRANSACTION ↗</a></p>}
